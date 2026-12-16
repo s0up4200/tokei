@@ -48,12 +48,6 @@ macro_rules! supported_formats {
                 ]
             }
 
-            pub fn all() -> &'static [&'static str] {
-                &[
-                    $( stringify!($name) ),+
-                ]
-            }
-
             pub fn all_feature_names() -> &'static [&'static str] {
                 &[
                     $( $feature ),+
@@ -154,10 +148,6 @@ supported_formats!(
                 .and_then(|hex: Vec<_>| Ok(serde_cbor::from_slice(&hex)?))
         },
         |languages| serde_cbor::to_vec(&languages).map(hex::encode),
-
-    (json, "json", Json [serde_json]) =>
-        serde_json::from_str,
-        serde_json::to_string,
 
     (yaml, "yaml", Yaml [serde_yaml]) =>
         serde_yaml::from_str,
