@@ -99,11 +99,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(Sort::Files) => entries.sort_by(|a, b| b.1.reports.len().cmp(&a.1.reports.len())),
         Some(Sort::Lines) => entries.sort_by(|a, b| b.1.lines().cmp(&a.1.lines())),
         None => {
-            entries.sort_by(|a, b| {
-                b.1.summarise()
-                    .lines()
-                    .cmp(&a.1.summarise().lines())
-                    .then_with(|| a.0.name().cmp(b.0.name()))
+            entries.sort_by_cached_key(|&(ty, l)| {
+                let lines = if cli.files {
+                    cli_utils::summarised_totals(l).0
+                } else {
+                    l.lines()
+                };
+                (std::cmp::Reverse(lines), ty.name())
             });
         }
     }

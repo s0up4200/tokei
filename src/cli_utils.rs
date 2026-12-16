@@ -47,6 +47,35 @@ pub fn setup_logger(verbose_option: u64) {
     builder.init();
 }
 
+/// Computes `(lines, code, comments, blanks)` including embedded children without cloning reports.
+pub fn summarised_totals(language: &Language) -> (usize, usize, usize, usize) {
+    let mut code = language.code;
+    let mut comments = language.comments;
+    let mut blanks = language.blanks;
+    for reports in language.children.values() {
+        for report in reports {
+            let (c, cm, b) = stats_totals(&report.stats);
+            code += c;
+            comments += cm;
+            blanks += b;
+        }
+    }
+    (code + comments + blanks, code, comments, blanks)
+}
+
+fn stats_totals(stats: &CodeStats) -> (usize, usize, usize) {
+    let mut code = stats.code;
+    let mut comments = stats.comments;
+    let mut blanks = stats.blanks;
+    for child in stats.blobs.values() {
+        let (c, cm, b) = stats_totals(child);
+        code += c;
+        comments += cm;
+        blanks += b;
+    }
+    (code, comments, blanks)
+}
+
 pub fn parse_or_exit<T>(s: impl AsRef<str>) -> T
 where
     T: FromStr,
@@ -630,8 +659,7 @@ impl<W: Write> Printer<W> {
     ) -> io::Result<()> {
         for &(ty, language) in entries {
             let color = self.palette.lang_color(*ty);
-            let summary = language.summarise();
-            let sum_lines = summary.lines();
+            let (sum_lines, sum_code, sum_comments, sum_blanks) = summarised_totals(language);
             let file_count = language.reports.len();
 
             // Language group header row: ● Rust (19 files)
@@ -650,14 +678,7 @@ impl<W: Write> Printer<W> {
                 language.inaccurate,
                 layout.name_w,
             )?;
-            self.write_stat_cells(
-                sum_lines,
-                summary.code,
-                summary.comments,
-                summary.blanks,
-                layout,
-                false,
-            )?;
+            self.write_stat_cells(sum_lines, sum_code, sum_comments, sum_blanks, layout, false)?;
             if layout.show_share {
                 self.write_share_cell(sum_lines, total_lines, color, layout.bar_w, false)?;
             }
