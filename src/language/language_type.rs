@@ -9,13 +9,14 @@ use std::{
 
 use crate::{
     config::Config,
-    language::syntax::{FileContext, LanguageContext, SyntaxCounter},
+    language::syntax::{
+        fast_starts_with, AnalysisReport, FileContext, LanguageContext, PlainToken, SyntaxCounter,
+    },
     stats::{CodeStats, Report},
     utils::{ext::SliceExt, fs as fsutils},
 };
 
 use encoding_rs_io::DecodeReaderBytesBuilder;
-use grep_searcher::{LineIter, LineStep};
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -37,23 +38,53 @@ impl LanguageType {
     /// Parses a given [`Path`] using the [`LanguageType`]. Returning [`Report`]
     /// on success and giving back ownership of [`PathBuf`] on error.
     pub fn parse(self, path: PathBuf, config: &Config) -> Result<Report, (io::Error, PathBuf)> {
-        let text = {
-            let f = match File::open(&path) {
-                Ok(f) => f,
-                Err(e) => return Err((e, path)),
-            };
-            let mut s = Vec::new();
-            let mut reader = DecodeReaderBytesBuilder::new().build(f);
+        let mut buf = Vec::new();
+        self.parse_with_buf(path, config, &mut buf)
+    }
 
-            if let Err(e) = reader.read_to_end(&mut s) {
-                return Err((e, path));
-            }
-            s
+    pub(crate) fn parse_with_buf(
+        self,
+        path: PathBuf,
+        config: &Config,
+        buf: &mut Vec<u8>,
+    ) -> Result<Report, (io::Error, PathBuf)> {
+        let mut f = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) => return Err((e, path)),
         };
+
+        buf.clear();
+        if let Err(e) = f.read_to_end(buf) {
+            return Err((e, path));
+        }
 
         let mut stats = Report::new(path);
 
-        stats += self.parse_from_slice(text, config);
+        if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            if std::str::from_utf8(&buf[3..]).is_ok() {
+                stats += self.parse_from_slice(&buf[3..], config);
+            } else {
+                let mut decoded = Vec::with_capacity(buf.len());
+                let mut reader = DecodeReaderBytesBuilder::new().build(&buf[..]);
+                if let Err(e) = reader.read_to_end(&mut decoded) {
+                    return Err((e, stats.name));
+                }
+                stats += self.parse_from_slice(&decoded, config);
+            }
+        } else if buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]) {
+            let mut decoded = Vec::with_capacity(buf.len());
+            let mut reader = DecodeReaderBytesBuilder::new().build(&buf[..]);
+            if let Err(e) = reader.read_to_end(&mut decoded) {
+                return Err((e, stats.name));
+            }
+            stats += self.parse_from_slice(&decoded, config);
+        } else {
+            stats += self.parse_from_slice(&buf[..], config);
+        }
+
+        if buf.capacity() > 4 * 1024 * 1024 {
+            *buf = Vec::with_capacity(64 * 1024);
+        }
 
         Ok(stats)
     }
@@ -81,54 +112,48 @@ impl LanguageType {
             syntax_mut
         };
 
-        if let Some(end) = syntax.shared.important_syntax.find(text).and_then(|m| {
-            // Get the position of the last line before the important
-            // syntax.
-            text[..=m.start()]
-                .iter()
-                .rev()
-                .position(|&c| c == b'\n')
-                .filter(|&p| p != 0)
-                .map(|p| m.start() - p)
-        }) {
-            let (skippable_text, rest) = text.split_at(end + 1);
-            let is_fortran = syntax.shared.is_fortran;
-            let is_literate = syntax.shared.is_literate;
-            let comments = syntax.shared.line_comments;
-            trace!(
-                "Using Simple Parse on {:?}",
-                String::from_utf8_lossy(skippable_text)
-            );
-            let parse_lines = move || self.parse_lines(config, rest, CodeStats::new(), syntax);
-            let simple_parse = move || {
-                LineIter::new(b'\n', skippable_text)
-                    .par_bridge()
-                    .map(|line| {
-                        // FORTRAN has a rule where it only counts as a comment if it's the
-                        // first character in the column, so removing starting whitespace
-                        // could cause a miscount.
-                        let line = if is_fortran { line } else { line.trim() };
-                        if line.trim().is_empty() {
-                            (1, 0, 0)
-                        } else if is_literate
-                            || comments.iter().any(|c| line.starts_with(c.as_bytes()))
-                        {
-                            (0, 0, 1)
-                        } else {
-                            (0, 1, 0)
-                        }
-                    })
-                    .reduce(|| (0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
-            };
+        let is_fortran = syntax.shared.is_fortran;
+        let is_literate = syntax.shared.is_literate;
+        let comments = syntax.shared.line_comments;
 
-            let (mut stats, (blanks, code, comments)) = rayon::join(parse_lines, simple_parse);
+        let Some(ref important) = syntax.shared.important_syntax else {
+            let (blanks, code, comment_lines) =
+                count_simple_lines(text, is_fortran, is_literate, comments);
+            let mut stats = CodeStats::new();
+            stats.blanks = blanks;
+            stats.code = code;
+            stats.comments = comment_lines;
+            return stats;
+        };
 
-            stats.blanks += blanks;
-            stats.code += code;
-            stats.comments += comments;
-            stats
-        } else {
-            self.parse_lines(config, text, CodeStats::new(), syntax)
+        match important.find(text) {
+            None => {
+                let (blanks, code, comment_lines) =
+                    count_simple_lines(text, is_fortran, is_literate, comments);
+                let mut stats = CodeStats::new();
+                stats.blanks = blanks;
+                stats.code = code;
+                stats.comments = comment_lines;
+                stats
+            }
+            Some(m) => {
+                if let Some(nl_pos) = memchr::memrchr(b'\n', &text[..m.start()]) {
+                    let (skippable_text, rest) = text.split_at(nl_pos + 1);
+                    trace!(
+                        "Using Simple Parse on {:?}",
+                        String::from_utf8_lossy(skippable_text)
+                    );
+                    let (blanks, code, comment_lines) =
+                        count_simple_lines(skippable_text, is_fortran, is_literate, comments);
+                    let mut stats = CodeStats::new();
+                    stats.blanks = blanks;
+                    stats.code = code;
+                    stats.comments = comment_lines;
+                    self.parse_lines(config, rest, stats, syntax)
+                } else {
+                    self.parse_lines(config, text, CodeStats::new(), syntax)
+                }
+            }
         }
     }
 
@@ -140,67 +165,151 @@ impl LanguageType {
         mut stats: CodeStats,
         mut syntax: SyntaxCounter,
     ) -> CodeStats {
-        let mut stepper = LineStep::new(b'\n', 0, lines.len());
+        let mut pos = 0;
+        let len = lines.len();
 
-        while let Some((start, end)) = stepper.next(lines) {
-            let line = &lines[start..end];
-            // FORTRAN has a rule where it only counts as a comment if it's the
-            // first character in the column, so removing starting whitespace
-            // could cause a miscount.
-            let line = if syntax.shared.is_fortran {
-                line
-            } else {
-                line.trim()
+        while pos < len {
+            let start = pos;
+            let end = match memchr::memchr(b'\n', &lines[pos..]) {
+                Some(off) => pos + off + 1,
+                None => len,
             };
-            trace!("{}", String::from_utf8_lossy(line));
+            pos = end;
 
-            if syntax.try_perform_single_line_analysis(line, &mut stats) {
-                continue;
+            let raw_line = &lines[start..end];
+            let (trim_start_rel, trim_end_rel) = raw_line.trim_bounds();
+            let is_blank = trim_start_rel == trim_end_rel;
+
+            if syntax.is_plain_mode() {
+                if is_blank {
+                    stats.blanks += 1;
+                    trace!("Blank No.{}", stats.blanks);
+                    continue;
+                }
+
+                if syntax.shared.is_fortran {
+                    if syntax
+                        .shared
+                        .important_syntax
+                        .as_ref()
+                        .map_or(true, |ac| !ac.is_match(raw_line))
+                    {
+                        if syntax.shared.is_literate
+                            || syntax
+                                .shared
+                                .line_comments
+                                .iter()
+                                .any(|c| fast_starts_with(raw_line, c.as_bytes()))
+                        {
+                            stats.comments += 1;
+                            trace!("Comment No.{}", stats.comments);
+                        } else {
+                            stats.code += 1;
+                            trace!("Code No.{}", stats.code);
+                        }
+                        continue;
+                    }
+                } else {
+                    let trim_start = start + trim_start_rel;
+                    let trim_end = start + trim_end_rel;
+                    let trimmed = &lines[trim_start..trim_end];
+                    trace!("{}", String::from_utf8_lossy(trimmed));
+
+                    let Some(ref ps) = syntax.shared.plain_searcher else {
+                        if syntax.shared.is_literate {
+                            stats.comments += 1;
+                        } else {
+                            stats.code += 1;
+                        }
+                        continue;
+                    };
+
+                    match ps.find(&lines[trim_start..end]) {
+                        None => {
+                            trace!("^ Skippable");
+                            if syntax.shared.is_literate {
+                                stats.comments += 1;
+                                trace!("Comment No.{}", stats.comments);
+                            } else {
+                                stats.code += 1;
+                                trace!("Code No.{}", stats.code);
+                            }
+                            continue;
+                        }
+                        Some((rel_start, rel_end, tok)) => {
+                            if matches!(tok, PlainToken::LineComment) {
+                                if syntax.shared.is_literate
+                                    || (rel_start == 0 && rel_end <= trimmed.len())
+                                {
+                                    stats.comments += 1;
+                                    trace!("Comment No.{}", stats.comments);
+                                } else {
+                                    stats.code += 1;
+                                    trace!("Code No.{}", stats.code);
+                                }
+                                continue;
+                            }
+
+                            let init = Some((trim_start + rel_start, trim_start + rel_end, tok));
+                            match syntax.perform_multi_line_analysis_with_initial(
+                                lines, trim_start, end, config, init,
+                            ) {
+                                AnalysisReport::Normal => {}
+                                AnalysisReport::ChildLanguage(FileContext {
+                                    language,
+                                    end: ctx_end,
+                                    stats: blob,
+                                }) => {
+                                    apply_child_context(&mut stats, &syntax, language, blob);
+                                    pos = ctx_end;
+                                    continue;
+                                }
+                            }
+
+                            let is_comment = if syntax.shared.is_literate {
+                                true
+                            } else if rel_start > 0 && syntax.quote.is_none() {
+                                false
+                            } else {
+                                syntax.line_is_comment(trimmed, config, false)
+                            };
+
+                            if is_comment {
+                                stats.comments += 1;
+                                trace!("Comment No.{}", stats.comments);
+                            } else {
+                                stats.code += 1;
+                                trace!("Code No.{}", stats.code);
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
+
+            let trimmed = &lines[start + trim_start_rel..start + trim_end_rel];
+            trace!("{}", String::from_utf8_lossy(trimmed));
 
             let started_in_comments = !syntax.stack.is_empty()
                 || (config.treat_doc_strings_as_comments == Some(true)
                     && syntax.quote.is_some()
                     && syntax.quote_is_doc_quote);
-            let ended_with_comments =
-                match syntax.perform_multi_line_analysis(lines, start, end, config) {
-                    crate::language::syntax::AnalysisReport::Normal(end) => end,
-                    crate::language::syntax::AnalysisReport::ChildLanguage(FileContext {
-                        language,
-                        end,
-                        stats: blob,
-                    }) => {
-                        match language {
-                            LanguageContext::Markdown { balanced, language } => {
-                                // Add the lines for the code fences.
-                                stats.comments += if balanced { 2 } else { 1 };
-                                // Add the code inside the fence to the stats.
-                                *stats.blobs.entry(language).or_default() += blob;
-                            }
-                            LanguageContext::Rust => {
-                                // Add all the markdown blobs.
-                                *stats.blobs.entry(LanguageType::Markdown).or_default() += blob;
-                            }
-                            LanguageContext::LinguaFranca => {
-                                let child_lang = syntax.get_lf_target_language();
-                                *stats.blobs.entry(child_lang).or_default() += blob;
-                            }
-                            LanguageContext::Html { language } => {
-                                stats.code += 1;
-                                // Add all the markdown blobs.
-                                *stats.blobs.entry(language).or_default() += blob;
-                            }
-                        }
 
-                        // Advance to after the language code and the delimiter..
-                        stepper = LineStep::new(b'\n', end, lines.len());
-                        continue;
-                    }
-                };
-            trace!("{}", String::from_utf8_lossy(line));
+            match syntax.perform_multi_line_analysis(lines, start, end, config) {
+                AnalysisReport::Normal => {}
+                AnalysisReport::ChildLanguage(FileContext {
+                    language,
+                    end: ctx_end,
+                    stats: blob,
+                }) => {
+                    apply_child_context(&mut stats, &syntax, language, blob);
+                    pos = ctx_end;
+                    continue;
+                }
+            }
 
             if syntax.shared.is_literate
-                || syntax.line_is_comment(line, config, ended_with_comments, started_in_comments)
+                || syntax.line_is_comment(trimmed, config, started_in_comments)
             {
                 stats.comments += 1;
                 trace!("Comment No.{}", stats.comments);
@@ -306,6 +415,116 @@ impl LanguageType {
     }
 }
 
+#[inline]
+fn count_simple_lines(
+    text: &[u8],
+    is_fortran: bool,
+    is_literate: bool,
+    comments: &[&str],
+) -> (usize, usize, usize) {
+    let mut blanks = 0usize;
+    let mut code = 0usize;
+    let mut comment_lines = 0usize;
+    let mut pos = 0;
+    let len = text.len();
+
+    if comments.is_empty() {
+        while pos < len {
+            let start = pos;
+            let end = match memchr::memchr(b'\n', &text[pos..]) {
+                Some(off) => pos + off + 1,
+                None => len,
+            };
+            pos = end;
+            let line = &text[start..end];
+            let (s, e) = line.trim_bounds();
+            if s == e {
+                blanks += 1;
+            } else if is_literate {
+                comment_lines += 1;
+            } else {
+                code += 1;
+            }
+        }
+    } else if is_fortran {
+        while pos < len {
+            let start = pos;
+            let end = match memchr::memchr(b'\n', &text[pos..]) {
+                Some(off) => pos + off + 1,
+                None => len,
+            };
+            pos = end;
+            let line = &text[start..end];
+            let (s, e) = line.trim_bounds();
+            if s == e {
+                blanks += 1;
+            } else if is_literate
+                || comments
+                    .iter()
+                    .any(|c| fast_starts_with(line, c.as_bytes()))
+            {
+                comment_lines += 1;
+            } else {
+                code += 1;
+            }
+        }
+    } else {
+        while pos < len {
+            let start = pos;
+            let end = match memchr::memchr(b'\n', &text[pos..]) {
+                Some(off) => pos + off + 1,
+                None => len,
+            };
+            pos = end;
+            let line = &text[start..end];
+            let (s, e) = line.trim_bounds();
+            if s == e {
+                blanks += 1;
+            } else if is_literate
+                || comments
+                    .iter()
+                    .any(|c| fast_starts_with(&line[s..e], c.as_bytes()))
+            {
+                comment_lines += 1;
+            } else {
+                code += 1;
+            }
+        }
+    }
+
+    (blanks, code, comment_lines)
+}
+
+#[inline]
+fn apply_child_context(
+    stats: &mut CodeStats,
+    syntax: &SyntaxCounter,
+    language: LanguageContext,
+    blob: CodeStats,
+) {
+    match language {
+        LanguageContext::Markdown { balanced, language } => {
+            // Add the lines for the code fences.
+            stats.comments += if balanced { 2 } else { 1 };
+            // Add the code inside the fence to the stats.
+            *stats.blobs.entry(language).or_default() += blob;
+        }
+        LanguageContext::Rust => {
+            // Add all the markdown blobs.
+            *stats.blobs.entry(LanguageType::Markdown).or_default() += blob;
+        }
+        LanguageContext::LinguaFranca => {
+            let child_lang = syntax.get_lf_target_language();
+            *stats.blobs.entry(child_lang).or_default() += blob;
+        }
+        LanguageContext::Html { language } => {
+            stats.code += 1;
+            // Add all the markdown blobs.
+            *stats.blobs.entry(language).or_default() += blob;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +570,76 @@ mod tests {
         assert_eq!(stats.blobs.len(), 1, "num embedded languages");
         let rust_stats = stats.blobs.get(&Rust).expect("should have a Rust entry");
         assert_stats(rust_stats, 2, 5, 1);
+    }
+
+    #[test]
+    fn rust_doc_comment_after_quoted_line_and_blank_line() {
+        let code = "let x = \"hello\";\n\n/// doc comment\nfn f() {}\n";
+        let stats = Rust.parse_from_str(code, &Config::default());
+        assert_stats(&stats, 1, 2, 0);
+        let md = stats
+            .blobs
+            .get(&Markdown)
+            .expect("expected Markdown doc blob");
+        assert_stats(md, 0, 0, 1);
+    }
+
+    #[test]
+    fn bom_utf8_and_utf16_files_parse_correctly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = "// comment\nfn main() {\n    println!(\"hi\");\n}\n";
+
+        // UTF-8 with BOM
+        let utf8_path = dir.path().join("utf8_bom.rs");
+        let mut utf8_bytes = vec![0xEF, 0xBB, 0xBF];
+        utf8_bytes.extend_from_slice(src.as_bytes());
+        fs::write(&utf8_path, utf8_bytes).unwrap();
+        let report = Rust.parse(utf8_path, &Config::default()).unwrap();
+        assert_stats(&report.stats, 0, 3, 1);
+
+        // UTF-16LE with BOM
+        let utf16le_path = dir.path().join("utf16le_bom.rs");
+        let mut utf16le_bytes = vec![0xFF, 0xFE];
+        for u in src.encode_utf16() {
+            utf16le_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&utf16le_path, utf16le_bytes).unwrap();
+        let report = Rust.parse(utf16le_path, &Config::default()).unwrap();
+        assert_stats(&report.stats, 0, 3, 1);
+
+        // UTF-16BE with BOM
+        let utf16be_path = dir.path().join("utf16be_bom.rs");
+        let mut utf16be_bytes = vec![0xFE, 0xFF];
+        for u in src.encode_utf16() {
+            utf16be_bytes.extend_from_slice(&u.to_be_bytes());
+        }
+        fs::write(&utf16be_path, utf16be_bytes).unwrap();
+        let report = Rust.parse(utf16be_path, &Config::default()).unwrap();
+        assert_stats(&report.stats, 0, 3, 1);
+
+        // UTF-8 BOM with invalid UTF-8 byte in a Jupyter notebook falls back to lossy decoding
+        let nb_path = dir.path().join("bom_invalid.ipynb");
+        let mut nb_bytes = vec![0xEF, 0xBB, 0xBF];
+        nb_bytes.extend_from_slice(br#"{"cells":[{"cell_type":"code","source":["x = 1\n","#);
+        nb_bytes.push(b'"');
+        nb_bytes.push(0xFF);
+        nb_bytes.extend_from_slice(
+            br#"\n"]}],"metadata":{"kernelspec":{"language":"python"},"language_info":{}}}"#,
+        );
+        fs::write(&nb_path, nb_bytes).unwrap();
+        let report = Jupyter.parse(nb_path, &Config::default()).unwrap();
+        assert_eq!(report.stats.code, 2);
+    }
+
+    #[test]
+    fn long_backtick_and_unclosed_script_lines_stay_linear() {
+        let mut md = vec![b'`'; 50_000];
+        md.push(b'\n');
+        let stats = Markdown.parse_from_slice(&md, &Config::default());
+        assert_stats(&stats, 0, 0, 1);
+
+        let html = "<script ".repeat(5_000);
+        let stats = Html.parse_from_str(&html, &Config::default());
+        assert_stats(&stats, 0, 1, 0);
     }
 }

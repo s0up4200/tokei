@@ -6,10 +6,12 @@ pub(crate) trait AsciiExt {
 }
 
 impl AsciiExt for u8 {
+    #[inline(always)]
     fn is_whitespace(&self) -> bool {
         *self == b' ' || (b'\x09'..=b'\x0d').contains(self)
     }
 
+    #[inline(always)]
     fn is_line_ending_whitespace(&self) -> bool {
         *self == b'\n'
     }
@@ -19,6 +21,8 @@ pub(crate) trait SliceExt {
     fn trim_first_and_last_line_of_whitespace(&self) -> &Self;
     fn trim_start(&self) -> &Self;
     fn trim(&self) -> &Self;
+    fn trim_bounds(&self) -> (usize, usize);
+    #[allow(dead_code)]
     fn contains_slice(&self, needle: &Self) -> bool;
 }
 
@@ -51,58 +55,45 @@ impl SliceExt for [u8] {
         &self[start..=end]
     }
 
+    #[inline]
     fn trim_start(&self) -> &Self {
-        let length = self.len();
-
-        if length == 0 {
-            return self;
+        let mut start = 0;
+        let len = self.len();
+        while start < len && self[start].is_whitespace() {
+            start += 1;
         }
-
-        let start = match self.iter().position(|c| !c.is_whitespace()) {
-            Some(start) => start,
-            None => return &[],
-        };
-
         &self[start..]
     }
 
-    fn trim(&self) -> &Self {
-        let length = self.len();
-
-        if length == 0 {
-            return self;
+    #[inline]
+    fn trim_bounds(&self) -> (usize, usize) {
+        let len = self.len();
+        let mut start = 0;
+        while start < len && self[start].is_whitespace() {
+            start += 1;
         }
-
-        let start = match self.iter().position(|c| !c.is_whitespace()) {
-            Some(start) => start,
-            None => return &[],
-        };
-
-        let end = match self.iter().rposition(|c| !c.is_whitespace()) {
-            Some(end) => end.max(start),
-            _ => length,
-        };
-
-        &self[start..=end]
+        if start == len {
+            return (len, len);
+        }
+        let mut end = len;
+        while end > start && self[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        (start, end)
     }
 
+    #[inline]
+    fn trim(&self) -> &Self {
+        let (start, end) = self.trim_bounds();
+        &self[start..end]
+    }
+
+    #[inline]
     fn contains_slice(&self, needle: &Self) -> bool {
-        let self_length = self.len();
-        let needle_length = needle.len();
-
-        if needle_length == 0 || needle_length > self_length {
+        if needle.is_empty() || needle.len() > self.len() {
             return false;
-        } else if needle_length == self_length {
-            return self == needle;
         }
-
-        for window in self.windows(needle_length) {
-            if needle == window {
-                return true;
-            }
-        }
-
-        false
+        memchr::memmem::find(self, needle).is_some()
     }
 }
 
