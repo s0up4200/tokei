@@ -49,7 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let columns = cli
         .columns
         .or(config.columns)
-        .or_else(|| term_size::dimensions().map(|(w, _)| w.min(100)))
+        .or_else(|| term_size::dimensions().map(|(w, _)| if cli.files { w } else { w.min(120) }))
         .unwrap_or(FALLBACK_ROW_LEN.max(85));
 
     if cli.streaming == Some(crate::cli::Streaming::Simple) {

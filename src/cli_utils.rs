@@ -315,9 +315,11 @@ struct TableLayout {
 }
 
 impl TableLayout {
+    #[allow(clippy::too_many_arguments)]
     fn compute(
         columns: usize,
         list_files: bool,
+        max_path_w: usize,
         total_files: usize,
         total_lines: usize,
         total_code: usize,
@@ -359,23 +361,49 @@ impl TableLayout {
         };
 
         let min_name_w = if list_files { 24 } else { 15 };
-        let show_share = columns >= fixed_nums + min_name_w + 18;
-        let bar_w = if !show_share {
-            0
-        } else if columns >= fixed_nums + min_name_w + 21 {
-            10
+        let spare = columns.saturating_sub(1 + fixed_nums + min_name_w);
+        let show_share = spare >= 18;
+
+        let (name_w, bar_w) = if !show_share {
+            let max_name = if list_files {
+                columns
+                    .saturating_sub(1 + fixed_nums)
+                    .min(max_path_w.max(min_name_w))
+            } else {
+                28
+            };
+            let nw = columns
+                .saturating_sub(1 + fixed_nums)
+                .clamp(min_name_w, max_name.max(min_name_w));
+            (nw, 0)
+        } else if list_files {
+            // In -f mode, fit the actual longest path up to full terminal width without huge gaps.
+            let bw = if spare >= 50 {
+                20
+            } else if spare >= 22 {
+                10
+            } else {
+                8
+            };
+            let share_w = 2 + bw + 2 + 6;
+            let avail_name = columns
+                .saturating_sub(1 + fixed_nums + share_w)
+                .max(min_name_w);
+            let nw = avail_name.min(max_path_w.max(min_name_w));
+            (nw, bw)
         } else {
-            8
+            // In summary mode, grow name_w smoothly to ~26 and give extra width to the Share bar.
+            let budget = spare.saturating_sub(10); // excludes "  " + "  " + "100.0%"
+            let base_bar = 10usize.min(budget);
+            let after_base = budget.saturating_sub(base_bar);
+            let name_extra = after_base.min(11); // min_name_w (15) + 11 = 26
+            let bar_extra = after_base.saturating_sub(name_extra);
+            let bw = (base_bar + bar_extra).clamp(8, 36);
+            let nw = (min_name_w + name_extra).min(30);
+            (nw, bw)
         };
+
         let share_w = if show_share { 2 + bar_w + 2 + 6 } else { 0 };
-
-        // Leading margin is 1 space; leave remaining space for name/path column.
-        let used_without_name = 1 + fixed_nums + share_w;
-        let max_name_w = if list_files { 48 } else { 24 };
-        let name_w = columns
-            .saturating_sub(used_without_name)
-            .clamp(min_name_w, max_name_w);
-
         let total_w = 1 + name_w + fixed_nums + share_w;
         let rule_w = total_w.saturating_sub(1);
 
@@ -439,9 +467,27 @@ impl<W: Write> Printer<W> {
         let total_files: usize = total.children.values().map(Vec::len).sum();
         let total_lines = total.lines();
 
+        let visible: Vec<(&LanguageType, &Language)> = sorted_entries
+            .iter()
+            .copied()
+            .filter(|(_, l)| !l.is_empty())
+            .collect();
+
+        let max_path_w = if self.list_files {
+            visible
+                .iter()
+                .flat_map(|(_, l)| l.reports.iter())
+                .map(|r| r.name.to_string_lossy().chars().count() + 4)
+                .max()
+                .unwrap_or(24)
+        } else {
+            0
+        };
+
         let layout = TableLayout::compute(
             self.columns,
             self.list_files,
+            max_path_w,
             total_files,
             total_lines,
             total.code,
@@ -449,12 +495,6 @@ impl<W: Write> Printer<W> {
             total.blanks,
             &self.number_format,
         );
-
-        let visible: Vec<(&LanguageType, &Language)> = sorted_entries
-            .iter()
-            .copied()
-            .filter(|(_, l)| !l.is_empty())
-            .collect();
 
         // Top GitHub-style segmented language bar (in summary view or multi-language -f view).
         if layout.show_share && total_lines > 0 && (!self.list_files || visible.len() > 1) {
@@ -499,7 +539,15 @@ impl<W: Write> Printer<W> {
 
         slices.sort_by(|a, b| b.1.cmp(&a.1));
 
-        // Group beyond top 4 into "Other" if there are more than 5 languages.
+        // Scale legend count with bar width so wider terminals show more top languages before "Other".
+        let max_named = if bar_width >= 108 {
+            6
+        } else if bar_width >= 92 {
+            5
+        } else {
+            4
+        };
+
         struct Segment {
             label: String,
             color: Color,
@@ -507,7 +555,7 @@ impl<W: Write> Printer<W> {
         }
 
         let mut segments: Vec<Segment> = Vec::new();
-        if slices.len() <= 5 {
+        if slices.len() <= max_named + 1 {
             for (ty, lines) in slices {
                 segments.push(Segment {
                     label: ty.name().to_string(),
@@ -516,14 +564,14 @@ impl<W: Write> Printer<W> {
                 });
             }
         } else {
-            for (ty, lines) in slices.iter().take(4) {
+            for (ty, lines) in slices.iter().take(max_named) {
                 segments.push(Segment {
                     label: ty.name().to_string(),
                     color: self.palette.lang_color(*ty),
                     lines: *lines,
                 });
             }
-            let other_lines: usize = slices.iter().skip(4).map(|(_, l)| *l).sum();
+            let other_lines: usize = slices.iter().skip(max_named).map(|(_, l)| *l).sum();
             if other_lines > 0 {
                 segments.push(Segment {
                     label: "Other".to_string(),
@@ -942,7 +990,16 @@ impl<W: Write> Printer<W> {
         if layout.show_share && total.lines() > 0 {
             let code_pct = (total.code as f64 / total.lines() as f64) * 100.0;
             let cmt_pct = (total.comments as f64 / total.lines() as f64) * 100.0;
-            let summary = if layout.bar_w >= 10 {
+            let blk_pct = (total.blanks as f64 / total.lines() as f64) * 100.0;
+            let avail = layout.bar_w + 8; // bar_w + 2 spaces + 6-char pct
+            let summary = if avail >= 34 {
+                format!(
+                    "{:.1}% code · {:.1}% cmt · {:.1}% blk",
+                    code_pct, cmt_pct, blk_pct
+                )
+            } else if avail >= 22 {
+                format!("{:.1}% code · {:.1}% cmt", code_pct, cmt_pct)
+            } else if avail >= 18 {
                 format!("{:.0}% code · {:.0}% cmt", code_pct, cmt_pct)
             } else {
                 format!("{:.0}% code", code_pct)
