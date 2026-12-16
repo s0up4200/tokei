@@ -423,9 +423,15 @@ impl SharedMatchers {
             | LanguageType::Vue
             | LanguageType::GlimmerJs
             | LanguageType::GlimmerTs => {
-                push_unique("<script", PlainToken::ContextHtmlScript);
-                push_unique("<style", PlainToken::ContextHtmlStyle);
-                push_unique("<template", PlainToken::ContextHtmlTemplate);
+                if important_syntax_patterns.contains(&"<script") {
+                    push_unique("<script", PlainToken::ContextHtmlScript);
+                }
+                if important_syntax_patterns.contains(&"<style") {
+                    push_unique("<style", PlainToken::ContextHtmlStyle);
+                }
+                if important_syntax_patterns.contains(&"<template") {
+                    push_unique("<template", PlainToken::ContextHtmlTemplate);
+                }
             }
             _ => {}
         }
@@ -562,6 +568,12 @@ pub(crate) enum AnalysisReport {
     ChildLanguage(FileContext),
 }
 
+enum ContextMatch {
+    Found(FileContext),
+    RetryAt(usize),
+    Exhausted,
+}
+
 impl SyntaxCounter {
     #[inline]
     pub(crate) fn new(language: LanguageType) -> Self {
@@ -612,6 +624,10 @@ impl SyntaxCounter {
     ) -> AnalysisReport {
         let mut pos = start;
         let mut scan_start = start;
+        let mut md_exhausted = false;
+        let mut script_exhausted = false;
+        let mut style_exhausted = false;
+        let mut template_exhausted = false;
 
         while pos < end {
             // 1. String mode: jump directly to closing quote or escape backslash.
@@ -780,33 +796,68 @@ impl SyntaxCounter {
                     return AnalysisReport::ChildLanguage(ctx);
                 }
                 PlainToken::ContextMarkdown => {
-                    if let Some(ctx) = self.parse_markdown_context(lines, m_start, end, config) {
-                        return AnalysisReport::ChildLanguage(ctx);
+                    if !md_exhausted {
+                        match self.parse_markdown_context(lines, m_start, end, config) {
+                            ContextMatch::Found(ctx) => return AnalysisReport::ChildLanguage(ctx),
+                            ContextMatch::RetryAt(next) => {
+                                pos = next;
+                                continue;
+                            }
+                            ContextMatch::Exhausted => {
+                                md_exhausted = true;
+                            }
+                        }
                     }
-                    pos = m_start + 1;
+                    pos = m_end;
                 }
                 PlainToken::ContextLinguaFranca => {
                     let ctx = self.parse_lf_context(lines, m_end, config);
                     return AnalysisReport::ChildLanguage(ctx);
                 }
                 PlainToken::ContextHtmlScript => {
-                    if let Some(ctx) = self.parse_html_script_context(lines, m_start, end, config) {
-                        return AnalysisReport::ChildLanguage(ctx);
+                    if !script_exhausted {
+                        match self.parse_html_script_context(lines, m_start, end, config) {
+                            ContextMatch::Found(ctx) => return AnalysisReport::ChildLanguage(ctx),
+                            ContextMatch::RetryAt(next) => {
+                                pos = next;
+                                continue;
+                            }
+                            ContextMatch::Exhausted => {
+                                script_exhausted = true;
+                            }
+                        }
                     }
-                    pos = m_start + 1;
+                    pos = m_end;
                 }
                 PlainToken::ContextHtmlStyle => {
-                    if let Some(ctx) = self.parse_html_style_context(lines, m_start, end, config) {
-                        return AnalysisReport::ChildLanguage(ctx);
+                    if !style_exhausted {
+                        match self.parse_html_style_context(lines, m_start, end, config) {
+                            ContextMatch::Found(ctx) => return AnalysisReport::ChildLanguage(ctx),
+                            ContextMatch::RetryAt(next) => {
+                                pos = next;
+                                continue;
+                            }
+                            ContextMatch::Exhausted => {
+                                style_exhausted = true;
+                            }
+                        }
                     }
-                    pos = m_start + 1;
+                    pos = m_end;
                 }
                 PlainToken::ContextHtmlTemplate => {
-                    if let Some(ctx) = self.parse_html_template_context(lines, m_start, end, config)
-                    {
-                        return AnalysisReport::ChildLanguage(ctx);
+                    if !template_exhausted {
+                        match self.parse_html_template_context(lines, m_start, end, config) {
+                            ContextMatch::Found(ctx) => return AnalysisReport::ChildLanguage(ctx),
+                            ContextMatch::RetryAt(next) => {
+                                pos = next;
+                                continue;
+                            }
+                            ContextMatch::Exhausted => {
+                                template_exhausted = true;
+                            }
+                        }
                     }
-                    pos = m_start + 1;
+                    pos = m_end;
                 }
             }
         }
@@ -878,12 +929,14 @@ impl SyntaxCounter {
         start: usize,
         end: usize,
         config: &Config,
-    ) -> Option<FileContext> {
+    ) -> ContextMatch {
         use std::str::FromStr;
 
-        let opening_fence = STARTING_MARKDOWN_REGEX.find(&lines[start..end])?;
+        let Some(opening_fence) = STARTING_MARKDOWN_REGEX.find(&lines[start..end]) else {
+            return ContextMatch::Exhausted;
+        };
         if opening_fence.start() != 0 {
-            return None;
+            return ContextMatch::RetryAt(start + opening_fence.start());
         }
         let start_of_code = start + opening_fence.end();
         let closing_fence = ENDING_MARKDOWN_REGEX.find(&lines[start_of_code..]);
@@ -897,9 +950,12 @@ impl SyntaxCounter {
         let balanced = closing_fence.is_some();
         let identifier = &opening_fence.as_bytes().trim()[3..];
 
-        let language = identifier
+        let Some(language) = identifier
             .split(|&b| b == b',')
-            .find_map(|s| LanguageType::from_str(&String::from_utf8_lossy(s)).ok())?;
+            .find_map(|s| LanguageType::from_str(&String::from_utf8_lossy(s)).ok())
+        else {
+            return ContextMatch::RetryAt(start_of_code);
+        };
         trace!(
             "{} BLOCK: {:?}",
             language,
@@ -907,7 +963,7 @@ impl SyntaxCounter {
         );
         let stats = language.parse_from_slice(lines[start_of_code..end_of_code].trim(), config);
 
-        Some(FileContext::new(
+        ContextMatch::Found(FileContext::new(
             LanguageContext::Markdown { balanced, language },
             end_of_code_block,
             stats,
@@ -935,14 +991,20 @@ impl SyntaxCounter {
         start: usize,
         end: usize,
         config: &Config,
-    ) -> Option<FileContext> {
-        let captures = START_SCRIPT.captures(&lines[start..end])?;
-        let full = captures.get(0)?;
+    ) -> ContextMatch {
+        let Some(captures) = START_SCRIPT.captures(&lines[start..end]) else {
+            return ContextMatch::Exhausted;
+        };
+        let Some(full) = captures.get(0) else {
+            return ContextMatch::Exhausted;
+        };
         if full.start() != 0 {
-            return None;
+            return ContextMatch::RetryAt(start + 1);
         }
         let start_of_code = start + full.end();
-        let closing_pos = memchr::memmem::find(&lines[start_of_code..], b"</script>")?;
+        let Some(closing_pos) = memchr::memmem::find(&lines[start_of_code..], b"</script>") else {
+            return ContextMatch::Exhausted;
+        };
         let end_of_code = start_of_code + closing_pos;
         let language = captures
             .get(1)
@@ -950,13 +1012,13 @@ impl SyntaxCounter {
             .unwrap_or(LanguageType::JavaScript);
         let script_contents = &lines[start_of_code..end_of_code];
         if script_contents.trim().is_empty() {
-            return None;
+            return ContextMatch::RetryAt(start + 1);
         }
         let stats = language.parse_from_slice(
             script_contents.trim_first_and_last_line_of_whitespace(),
             config,
         );
-        Some(FileContext::new(
+        ContextMatch::Found(FileContext::new(
             LanguageContext::Html { language },
             end_of_code,
             stats,
@@ -969,16 +1031,22 @@ impl SyntaxCounter {
         start: usize,
         end: usize,
         config: &Config,
-    ) -> Option<FileContext> {
+    ) -> ContextMatch {
         use std::str::FromStr;
 
-        let captures = START_STYLE.captures(&lines[start..end])?;
-        let full = captures.get(0)?;
+        let Some(captures) = START_STYLE.captures(&lines[start..end]) else {
+            return ContextMatch::Exhausted;
+        };
+        let Some(full) = captures.get(0) else {
+            return ContextMatch::Exhausted;
+        };
         if full.start() != 0 {
-            return None;
+            return ContextMatch::RetryAt(start + 1);
         }
         let start_of_code = start + full.end();
-        let closing_pos = memchr::memmem::find(&lines[start_of_code..], b"</style>")?;
+        let Some(closing_pos) = memchr::memmem::find(&lines[start_of_code..], b"</style>") else {
+            return ContextMatch::Exhausted;
+        };
         let end_of_code = start_of_code + closing_pos;
         let language = captures
             .get(1)
@@ -989,13 +1057,13 @@ impl SyntaxCounter {
             .unwrap_or(LanguageType::Css);
         let style_contents = &lines[start_of_code..end_of_code];
         if style_contents.trim().is_empty() {
-            return None;
+            return ContextMatch::RetryAt(start + 1);
         }
         let stats = language.parse_from_slice(
             style_contents.trim_first_and_last_line_of_whitespace(),
             config,
         );
-        Some(FileContext::new(
+        ContextMatch::Found(FileContext::new(
             LanguageContext::Html { language },
             end_of_code,
             stats,
@@ -1008,16 +1076,23 @@ impl SyntaxCounter {
         start: usize,
         end: usize,
         config: &Config,
-    ) -> Option<FileContext> {
+    ) -> ContextMatch {
         use std::str::FromStr;
 
-        let captures = START_TEMPLATE.captures(&lines[start..end])?;
-        let full = captures.get(0)?;
+        let Some(captures) = START_TEMPLATE.captures(&lines[start..end]) else {
+            return ContextMatch::Exhausted;
+        };
+        let Some(full) = captures.get(0) else {
+            return ContextMatch::Exhausted;
+        };
         if full.start() != 0 {
-            return None;
+            return ContextMatch::RetryAt(start + 1);
         }
         let start_of_code = start + full.end();
-        let closing_pos = memchr::memmem::find(&lines[start_of_code..], b"</template>")?;
+        let Some(closing_pos) = memchr::memmem::find(&lines[start_of_code..], b"</template>")
+        else {
+            return ContextMatch::Exhausted;
+        };
         let end_of_code = start_of_code + closing_pos;
         let language = captures
             .get(1)
@@ -1028,13 +1103,13 @@ impl SyntaxCounter {
             .unwrap_or(LanguageType::Html);
         let template_contents = &lines[start_of_code..end_of_code];
         if template_contents.trim().is_empty() {
-            return None;
+            return ContextMatch::RetryAt(start + 1);
         }
         let stats = language.parse_from_slice(
             template_contents.trim_first_and_last_line_of_whitespace(),
             config,
         );
-        Some(FileContext::new(
+        ContextMatch::Found(FileContext::new(
             LanguageContext::Html { language },
             end_of_code,
             stats,

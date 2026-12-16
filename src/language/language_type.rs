@@ -61,7 +61,16 @@ impl LanguageType {
         let mut stats = Report::new(path);
 
         if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            stats += self.parse_from_slice(&buf[3..], config);
+            if std::str::from_utf8(&buf[3..]).is_ok() {
+                stats += self.parse_from_slice(&buf[3..], config);
+            } else {
+                let mut decoded = Vec::with_capacity(buf.len());
+                let mut reader = DecodeReaderBytesBuilder::new().build(&buf[..]);
+                if let Err(e) = reader.read_to_end(&mut decoded) {
+                    return Err((e, stats.name));
+                }
+                stats += self.parse_from_slice(&decoded, config);
+            }
         } else if buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]) {
             let mut decoded = Vec::with_capacity(buf.len());
             let mut reader = DecodeReaderBytesBuilder::new().build(&buf[..]);
@@ -607,5 +616,30 @@ mod tests {
         fs::write(&utf16be_path, utf16be_bytes).unwrap();
         let report = Rust.parse(utf16be_path, &Config::default()).unwrap();
         assert_stats(&report.stats, 0, 3, 1);
+
+        // UTF-8 BOM with invalid UTF-8 byte in a Jupyter notebook falls back to lossy decoding
+        let nb_path = dir.path().join("bom_invalid.ipynb");
+        let mut nb_bytes = vec![0xEF, 0xBB, 0xBF];
+        nb_bytes.extend_from_slice(br#"{"cells":[{"cell_type":"code","source":["x = 1\n","#);
+        nb_bytes.push(b'"');
+        nb_bytes.push(0xFF);
+        nb_bytes.extend_from_slice(
+            br#"\n"]}],"metadata":{"kernelspec":{"language":"python"},"language_info":{}}}"#,
+        );
+        fs::write(&nb_path, nb_bytes).unwrap();
+        let report = Jupyter.parse(nb_path, &Config::default()).unwrap();
+        assert_eq!(report.stats.code, 2);
+    }
+
+    #[test]
+    fn long_backtick_and_unclosed_script_lines_stay_linear() {
+        let mut md = vec![b'`'; 50_000];
+        md.push(b'\n');
+        let stats = Markdown.parse_from_slice(&md, &Config::default());
+        assert_stats(&stats, 0, 0, 1);
+
+        let html = "<script ".repeat(5_000);
+        let stats = Html.parse_from_str(&html, &Config::default());
+        assert_stats(&stats, 0, 1, 0);
     }
 }
