@@ -288,18 +288,6 @@ impl Palette {
             s.cyan().bold()
         }
     }
-
-    fn other_bar_color(&self) -> Color {
-        if self.truecolor {
-            Color::TrueColor {
-                r: 126,
-                g: 231,
-                b: 135,
-            }
-        } else {
-            Color::Green
-        }
-    }
 }
 
 struct TableLayout {
@@ -496,12 +484,6 @@ impl<W: Write> Printer<W> {
             &self.number_format,
         );
 
-        // Top GitHub-style segmented language bar (in summary view or multi-language -f view).
-        if layout.show_share && total_lines > 0 && (!self.list_files || visible.len() > 1) {
-            self.print_top_bar(&visible, total_lines, layout.rule_w)?;
-            writeln!(self.writer)?;
-        }
-
         self.print_header(&layout)?;
 
         if self.list_files {
@@ -518,148 +500,6 @@ impl<W: Write> Printer<W> {
         }
 
         self.print_total(&total, total_files, &layout)
-    }
-
-    fn print_top_bar(
-        &mut self,
-        entries: &[(&LanguageType, &Language)],
-        total_lines: usize,
-        bar_width: usize,
-    ) -> io::Result<()> {
-        // Compute each language's summarized line count and sort descending for the top bar.
-        let mut slices: Vec<(LanguageType, usize)> = entries
-            .iter()
-            .map(|&(ty, lang)| (*ty, lang.summarise().lines()))
-            .filter(|&(_, lines)| lines > 0)
-            .collect();
-
-        if slices.is_empty() || bar_width == 0 {
-            return Ok(());
-        }
-
-        slices.sort_by(|a, b| b.1.cmp(&a.1));
-
-        // Scale legend count with bar width so wider terminals show more top languages before "Other".
-        let max_named = if bar_width >= 108 {
-            6
-        } else if bar_width >= 92 {
-            5
-        } else {
-            4
-        };
-
-        struct Segment {
-            label: String,
-            color: Color,
-            lines: usize,
-        }
-
-        let mut segments: Vec<Segment> = Vec::new();
-        if slices.len() <= max_named + 1 {
-            for (ty, lines) in slices {
-                segments.push(Segment {
-                    label: ty.name().to_string(),
-                    color: self.palette.lang_color(ty),
-                    lines,
-                });
-            }
-        } else {
-            for (ty, lines) in slices.iter().take(max_named) {
-                segments.push(Segment {
-                    label: ty.name().to_string(),
-                    color: self.palette.lang_color(*ty),
-                    lines: *lines,
-                });
-            }
-            let other_lines: usize = slices.iter().skip(max_named).map(|(_, l)| *l).sum();
-            if other_lines > 0 {
-                segments.push(Segment {
-                    label: "Other".to_string(),
-                    color: self.palette.other_bar_color(),
-                    lines: other_lines,
-                });
-            }
-        }
-
-        // Largest-remainder allocation so widths sum to exactly `bar_width`.
-        let n = segments.len();
-        let mut widths = vec![0usize; n];
-        let mut remainders: Vec<(usize, f64)> = Vec::with_capacity(n);
-        let mut used = 0usize;
-
-        for (i, seg) in segments.iter().enumerate() {
-            let exact = (seg.lines as f64 / total_lines as f64) * bar_width as f64;
-            let base = (exact.floor() as usize).max(1);
-            widths[i] = base;
-            used += base;
-            remainders.push((i, exact - exact.floor()));
-        }
-
-        if used > bar_width {
-            // Trim excess from the widest segments.
-            let mut excess = used - bar_width;
-            while excess > 0 {
-                if let Some((idx, _)) = widths.iter().enumerate().max_by_key(|&(_, w)| *w) {
-                    if widths[idx] > 1 {
-                        widths[idx] -= 1;
-                        excess -= 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        } else if used < bar_width {
-            let mut rem = bar_width - used;
-            remainders.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            for (idx, _) in remainders {
-                if rem == 0 {
-                    break;
-                }
-                widths[idx] += 1;
-                rem -= 1;
-            }
-        }
-
-        // Render segmented bar.
-        write!(self.writer, " ")?;
-        for (seg, &w) in segments.iter().zip(widths.iter()) {
-            if w > 0 {
-                let piece = "━".repeat(w);
-                write!(self.writer, "{}", piece.color(seg.color))?;
-            }
-        }
-        writeln!(self.writer)?;
-
-        // Render compact legend (respecting bar_width so it doesn't wrap awkwardly).
-        write!(self.writer, " ")?;
-        let mut col = 0usize;
-        for (i, seg) in segments.iter().enumerate() {
-            let pct = (seg.lines as f64 / total_lines as f64) * 100.0;
-            let text = if pct < 0.05 {
-                format!("{} <0.1%", seg.label)
-            } else {
-                format!("{} {:.1}%", seg.label, pct)
-            };
-            let item_w = 2 + text.chars().count(); // "● " + text
-            let sep_w = if i == 0 { 0 } else { 3 };
-            if i > 0 && col + sep_w + item_w > bar_width {
-                break;
-            }
-            if i > 0 {
-                write!(self.writer, "   ")?;
-                col += sep_w;
-            }
-            write!(
-                self.writer,
-                "{} {}",
-                "●".color(seg.color),
-                self.palette.muted(&text)
-            )?;
-            col += item_w;
-        }
-        writeln!(self.writer)
     }
 
     fn print_header(&mut self, layout: &TableLayout) -> io::Result<()> {
