@@ -11,9 +11,6 @@ pub const LANGUAGE_COLUMN_WIDTH: usize = 10;
 /// Path column width
 pub const PATH_COLUMN_WIDTH: usize = 80;
 
-/// Files column width
-pub const FILES_COLUMN_WIDTH: usize = 8;
-
 /// Lines column width
 pub const LINES_COLUMN_WIDTH: usize = 12;
 
