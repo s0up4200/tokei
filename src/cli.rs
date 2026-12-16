@@ -217,8 +217,8 @@ impl Cli {
                     .value_parser(["commas", "dots", "plain", "underscores"])
                     .conflicts_with("output")
                     .help(
-                        "Format of printed numbers, i.e., plain (1234, default), \
-                        commas (1,234), dots (1.234), or underscores (1_234). Cannot be \
+                        "Format of printed numbers, i.e., commas (1,234, default), \
+                        plain (1234), dots (1.234), or underscores (1_234). Cannot be \
                         used with --output.",
                     ),
             )
