@@ -15,6 +15,7 @@ pub enum LanguageType {
 }
 
 impl LanguageType {
+    pub(crate) const COUNT: usize = {{ languages | length }};
 
     /// Returns the display name of a language.
     ///
@@ -216,6 +217,7 @@ impl LanguageType {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn any_comments(self) -> &'static [&'static str] {
         match self {
             {% for key, value in languages -%}
@@ -303,7 +305,7 @@ impl LanguageType {
         }
 
         match fsutils::get_extension(entry) {
-            Some(extension) => LanguageType::from_file_extension(extension.as_str()),
+            Some(extension) => LanguageType::from_file_extension(&extension),
             None => LanguageType::from_shebang(entry),
         }
     }
