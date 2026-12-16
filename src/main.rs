@@ -49,15 +49,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let columns = cli
         .columns
         .or(config.columns)
-        .or_else(|| {
-            if cli.files {
-                term_size::dimensions().map(|(w, _)| w)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(FALLBACK_ROW_LEN)
-        .max(FALLBACK_ROW_LEN);
+        .or_else(|| term_size::dimensions().map(|(w, _)| w.min(100)))
+        .unwrap_or(FALLBACK_ROW_LEN.max(85));
 
     if cli.streaming == Some(crate::cli::Streaming::Simple) {
         println!(
@@ -96,33 +89,36 @@ fn main() -> Result<(), Box<dyn Error>> {
         printer.print_inaccuracy_warning()?;
     }
 
-    printer.print_header()?;
+    let sort_category = cli.sort.or(config.sort);
+    let mut entries: Vec<(&tokei::LanguageType, &tokei::Language)> = languages.iter().collect();
 
-    let mut is_sorted = false;
-    if let Some(sort_category) = cli.sort.or(config.sort) {
-        for (_, ref mut language) in &mut languages {
-            language.sort_by(sort_category);
+    match sort_category {
+        Some(Sort::Blanks) => entries.sort_by(|a, b| b.1.blanks.cmp(&a.1.blanks)),
+        Some(Sort::Comments) => entries.sort_by(|a, b| b.1.comments.cmp(&a.1.comments)),
+        Some(Sort::Code) => entries.sort_by(|a, b| b.1.code.cmp(&a.1.code)),
+        Some(Sort::Files) => entries.sort_by(|a, b| b.1.reports.len().cmp(&a.1.reports.len())),
+        Some(Sort::Lines) => entries.sort_by(|a, b| b.1.lines().cmp(&a.1.lines())),
+        None => {
+            entries.sort_by(|a, b| {
+                b.1.summarise()
+                    .lines()
+                    .cmp(&a.1.summarise().lines())
+                    .then_with(|| a.0.name().cmp(b.0.name()))
+            });
         }
-
-        let mut languages: Vec<_> = languages.iter().collect();
-        match sort_category {
-            Sort::Blanks => languages.sort_by(|a, b| b.1.blanks.cmp(&a.1.blanks)),
-            Sort::Comments => languages.sort_by(|a, b| b.1.comments.cmp(&a.1.comments)),
-            Sort::Code => languages.sort_by(|a, b| b.1.code.cmp(&a.1.code)),
-            Sort::Files => languages.sort_by(|a, b| b.1.reports.len().cmp(&a.1.reports.len())),
-            Sort::Lines => languages.sort_by(|a, b| b.1.lines().cmp(&a.1.lines())),
-        }
-        is_sorted = true;
-        if cli.sort_reverse {
-            printer.print_results(languages.into_iter().rev(), cli.compact, is_sorted)?;
-        } else {
-            printer.print_results(languages.into_iter(), cli.compact, is_sorted)?;
-        }
-    } else {
-        printer.print_results(languages.iter(), cli.compact, is_sorted)?;
     }
 
-    printer.print_total(&languages)?;
+    if cli.sort_reverse {
+        entries.reverse();
+    }
+
+    printer.print_all(
+        &languages,
+        &entries,
+        cli.compact,
+        sort_category,
+        cli.sort_reverse,
+    )?;
 
     Ok(())
 }
