@@ -281,14 +281,6 @@ impl Palette {
         }
     }
 
-    fn comments(&self, s: &str) -> ColoredString {
-        if self.truecolor {
-            s.truecolor(86, 212, 221)
-        } else {
-            s.cyan()
-        }
-    }
-
     fn accent_bold(&self, s: &str) -> ColoredString {
         if self.truecolor {
             s.truecolor(121, 192, 255).bold()
@@ -943,8 +935,8 @@ impl<W: Write> Printer<W> {
             " {} {} {} {}",
             lines_str.bold(),
             self.palette.accent_bold(&code_str),
-            self.palette.comments(&comments_str).bold(),
-            self.palette.muted(&blanks_str).bold(),
+            self.palette.muted(&comments_str).bold(),
+            self.palette.dim(&blanks_str).bold(),
         )?;
 
         if layout.show_share && total.lines() > 0 {
@@ -1050,16 +1042,16 @@ impl<W: Write> Printer<W> {
         }
     }
 
-    fn write_num_files(&mut self, files: usize, width: usize, muted: bool) -> io::Result<()> {
+    fn write_num_files(&mut self, files: usize, width: usize, is_child: bool) -> io::Result<()> {
         let s = format!(
             "{:>w$}",
             files.to_formatted_string(&self.number_format),
             w = width
         );
-        if muted {
-            write!(self.writer, " {}", self.palette.muted(&s))
+        if is_child {
+            write!(self.writer, " {}", self.palette.dim(&s))
         } else {
-            write!(self.writer, " {}", s)
+            write!(self.writer, " {}", self.palette.muted(&s))
         }
     }
 
@@ -1078,9 +1070,9 @@ impl<W: Write> Printer<W> {
             w = layout.lines_w
         );
         if is_child {
-            write!(self.writer, " {}", self.palette.muted(&lines_s))?;
+            write!(self.writer, " {}", self.palette.dim(&lines_s))?;
         } else {
-            write!(self.writer, " {}", lines_s)?;
+            write!(self.writer, " {}", self.palette.muted(&lines_s))?;
         }
 
         if code == 0 {
@@ -1108,7 +1100,11 @@ impl<W: Write> Printer<W> {
                 comments.to_formatted_string(&self.number_format),
                 w = layout.comments_w
             );
-            write!(self.writer, " {}", self.palette.comments(&s))?;
+            if is_child {
+                write!(self.writer, " {}", self.palette.dim(&s))?;
+            } else {
+                write!(self.writer, " {}", self.palette.muted(&s))?;
+            }
         }
 
         if blanks == 0 {
@@ -1120,7 +1116,7 @@ impl<W: Write> Printer<W> {
                 blanks.to_formatted_string(&self.number_format),
                 w = layout.blanks_w
             );
-            write!(self.writer, " {}", self.palette.muted(&s))
+            write!(self.writer, " {}", self.palette.dim(&s))
         }
     }
 
